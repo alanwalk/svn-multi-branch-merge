@@ -5,14 +5,14 @@ import type { MergeResult } from './merger.js';
 import type { StatusEntry, StatusReadOptions } from './svn.js';
 import { logEvent } from './run-log.js';
 
-type Progress = (line: string) => void;
+type Progress = (line: string, stream?: 'stdout' | 'stderr', rawLine?: string) => void;
 
 export interface EngineOverrides {
   exists?: (path: string) => boolean;
   update?: (path: string, onLine: Progress) => Promise<boolean>;
   merge?: (sourceUrl: string, revisions: string[], path: string, onLine: Progress) => Promise<boolean>;
   resolve?: (path: string, accept: 'theirs-full' | 'working', onLine: Progress) => Promise<boolean>;
-  status?: (path: string, options?: StatusReadOptions) => StatusEntry[] | Promise<StatusEntry[]>;
+  status?: (path: string, options?: StatusReadOptions & { targets?: string[] }) => StatusEntry[] | Promise<StatusEntry[]>;
   commit?: (path: string, message: string, onLine: Progress, targets?: string[]) => Promise<boolean>;
   merged?: (sourceUrl: string, path: string, revisions: string[]) => Promise<Set<string>>;
 }

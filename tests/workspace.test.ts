@@ -132,7 +132,11 @@ test('real SVN: filter merged revisions, protect ignored changes and commit only
     const recursive = svn('mergeinfo', '--show-revs', 'eligible', '--depth', 'infinity', '-r', multi, `${url}/trunk`, paths.partial);
     assert.match(recursive, new RegExp(`r${multi}\\*`));
     const full = await svnEligibleRevisions(`${url}/trunk@${multi}`, paths.partial, multi);
-    assert.ok(full.includes(multi), 'recursive full merge includes historical subtree gaps');
+    assert.ok(!full.includes(multi), 'historical subtree gaps do not expand the branch-root full merge plan');
+    assert.ok((await svnMergedRevisions(`${url}/trunk`, paths.partial, [multi])).has(multi));
+    const alreadyMerged = await mergeBranch('partial', paths.partial, `${url}/trunk`, ['-c', multi], quiet);
+    assert.equal(alreadyMerged.status, 'unchanged', JSON.stringify(alreadyMerged));
+    assert.deepEqual(alreadyMerged.revisions, []);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

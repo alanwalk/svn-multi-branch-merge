@@ -134,6 +134,9 @@ test('quick CLI requires confirmation by default and auto-commits only with -C i
       assert.doesNotMatch(output, /Committed revision \d+\./);
       const committedLog = readNewLog();
       assert.equal(committedLog.match(/\[svn(?:merge)? #\d+ status\] 开始 svn /g)?.length, 7, 'one normal revision needs only seven status commands');
+      const mergeinfoCommands = committedLog.match(/\[svn(?:merge)? #\d+ mergeinfo\] 开始 svn .*$/gm) ?? [];
+      assert.equal(mergeinfoCommands.length, 2, 'check branch-root mergeinfo once before and once after update');
+      assert.ok(mergeinfoCommands.every(line => !line.includes('"--depth"')));
       assert.match(committedLog, /\[确认\] 全部正常，自动提交/);
       assert.match(committedLog, /\[svnmerge #\d+ commit\] 开始 svn /);
       const committedRevision = run('svnlook', ['youngest', repo]).trim();
@@ -143,6 +146,22 @@ test('quick CLI requires confirmation by default and auto-commits only with -C i
       assert.equal(svn('cat', `${url}/child/file.txt`).trim(), `change ${index}`);
       assert.equal(svn('cat', `${url}/leaf/file.txt`).trim(), 'initial');
     }
+    writeFileSync(join(root, 'child/svnmerge.yaml'), 'ignore: [svnmerge.yaml]\n');
+    const localScanRevisions: string[] = [];
+    for (const text of ['first local scan', 'second full scan']) {
+      writeFileSync(join(root, 'source/file.txt'), `${text}\n`);
+      svn('commit', join(root, 'source'), '-m', text);
+      localScanRevisions.push(run('svnlook', ['youngest', repo]).trim());
+    }
+    assert.match(launch(localScanRevisions.join(','), '-C'), /提交成功/);
+    const localScanLog = readNewLog();
+    assert.match(localScanLog, /\[合并\/child\] 局部状态检查/);
+    assert.match(localScanLog, /\[合并\/child\] 全量状态检查: 合并汇总前完整检查/);
+    const statusCommands = localScanLog.match(/\[svnmerge #\d+ status\] 开始 svn .*$/gm) ?? [];
+    assert.equal(statusCommands.filter(line => line.includes('"--depth","empty"')).length, 1);
+    assert.equal(localScanLog.match(/\[svnmerge #\d+ merge\] 开始 svn /g)?.length, 2);
+    assert.equal(svn('cat', `${url}/child/file.txt`).trim(), 'second full scan');
+
     const before = run('svnlook', ['youngest', repo]).trim();
     assert.match(launch(), /无需执行/);
     assert.match(readNewLog(), /无需执行/);

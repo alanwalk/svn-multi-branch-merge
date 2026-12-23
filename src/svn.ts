@@ -174,21 +174,17 @@ export function parseStatusXml(xml: string): StatusEntry[] {
 export async function svnMergedRevisions(source: string, target: string, revisions: string[]): Promise<Set<string>> {
   if (!revisions.length) return new Set();
   const sorted = [...revisions].sort((a, b) => Number(a) - Number(b));
-  const query = (kind: string, depth: string) => svnCapture(['mergeinfo', '--non-interactive', '--show-revs', kind, '--depth', depth,
+  const merged = await svnCapture(['mergeinfo', '--non-interactive', '--show-revs', 'merged',
     '-r', `${sorted[0]}:${sorted.at(-1)}`, source, target]);
-  const [merged, eligible] = await Promise.all([query('merged', 'empty'), query('eligible', 'infinity')]);
-  // Require branch-root merge evidence; recursive 'merged' can contain subtree-only merges.
-  const pending = new Set(eligible.split(/\r?\n/).map(line => /^r(\d+)\*?$/.exec(line.trim())?.[1]).filter(Boolean));
+  // Revision eligibility is determined by the branch root mergeinfo.
   return new Set(merged.split(/\r?\n/).filter(line => /^r\d+$/.test(line.trim()))
-    .map(line => line.trim().slice(1)).filter(revision => !pending.has(revision)));
+    .map(line => line.trim().slice(1)));
 }
 
 export async function svnEligibleRevisions(source: string, target: string, head: string): Promise<string[]> {
-  const outputs = await Promise.all(['empty', 'infinity'].map(depth => svnCapture([
-    'mergeinfo', '--non-interactive', '--show-revs', 'eligible', '--depth', depth, '-r', `1:${head}`, source, target,
-  ])));
-  return [...new Set(outputs.flatMap(output => output.split(/\r?\n/)
-    .map(line => /^r(\d+)\*?$/.exec(line.trim())?.[1]).filter((value): value is string => Boolean(value))))]
+  const output = await svnCapture(['mergeinfo', '--non-interactive', '--show-revs', 'eligible', '-r', `1:${head}`, source, target]);
+  return [...new Set(output.split(/\r?\n/)
+    .map(line => /^r(\d+)$/.exec(line.trim())?.[1]).filter((value): value is string => Boolean(value)))]
     .sort((a, b) => Number(a) - Number(b));
 }
 
