@@ -84,5 +84,22 @@ test('real SVN per-branch ignores revert conflicts/additions/deletions/propertie
     assert.equal(svn('cat', `${url}/b/Doc/conflict`), 'incoming');
     assert.equal(svn('cat', `${url}/a/normal`), 'incoming normal');
     assert.ok(!svn('proplist', `${url}/a/Doc/property`).includes('custom'));
+
+    // Ordinary status omits clean changelist members. An ignored directory's
+    // recursive revert still has to inspect the full state before touching them.
+    const protectedTarget = join(root, 'protected');
+    svn('copy', `${url}/source`, `${url}/protected`, '-m', 'protected branch');
+    svn('checkout', `${url}/protected`, protectedTarget);
+    writeFileSync(join(protectedTarget, 'svnmerge.yaml'), 'ignore: [svnmerge.yaml, Doc]\n');
+    svn('changelist', 'ignore-on-commit', join(protectedTarget, 'Doc/conflict'));
+    svn('update', source);
+    svn('propset', 'custom', 'incoming directory property', join(source, 'Doc'));
+    svn('commit', source, '-m', 'directory property');
+    const protectedRevision = run('svnlook', ['youngest', repo]);
+    const protectedResult = await mergeBranch('protected', protectedTarget, `${url}/source`, ['-c', protectedRevision], quiet);
+    assert.equal(protectedResult.status, 'error', JSON.stringify(protectedResult));
+    assert.match(protectedResult.message ?? '', /ignore 规则涉及受保护路径/);
+    assert.equal(svn('propget', 'custom', join(protectedTarget, 'Doc')), 'incoming directory property', 'must not revert a protected directory');
+    assert.equal(readFileSync(join(protectedTarget, 'Doc/conflict'), 'utf8'), 'incoming\n');
   } finally { rmSync(root, { recursive: true, force: true }); }
 });

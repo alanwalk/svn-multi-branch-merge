@@ -7,12 +7,13 @@ This repository provides an interactive Node.js CLI for merging SVN revisions in
 - `src/main.ts`: prompts, revision selection, branch selection, and summary display.
 - `src/cli.ts`: positional quick-start arguments and validation; omitted revisions mean full merge.
 - `src/branch-select.ts`: direct-child target selection with a source-level select-all control; neither the source nor deeper descendants are targets.
-- `src/merger.ts`: conflict resolution, branch results, and confirmation before committing.
+- `src/merger.ts`: orchestrates branch results and confirmation before committing, delegating merge and commit execution to `svnmerge`.
+- `src/engine-client.ts`: loads the non-interactive `svn-merge-tool` engine API and forwards its logging.
 - `src/progress.ts`: compact terminal progress with one latest status per branch.
 - `src/concurrency.ts`: shared bounded workers and target-path validation for checking, cleanup, and merging.
-- `src/workspace.ts`: dirty-workspace checks and ignored-file snapshots.
-- `src/merge-ignore.ts`: per-target YAML ignore paths, revert and commit exclusion; preserve overlapping `ignore-on-commit` files.
-- `src/svn.ts`: SVN subprocess execution, log parsing, and status checks.
+- `src/workspace.ts`: delegates workspace cleanup and dirty-entry classification, with bounded multi-target orchestration.
+- `src/merge-ignore.ts`: delegates per-target YAML and global ignore-rule handling to `svnmerge`.
+- `src/svn.ts`: SVN status, revision and log queries; mutating SVN operations are delegated to `svnmerge`.
 - `src/encoding.ts`: UTF-8/GBK decoding and stream line buffering.
 - `src/config.ts`: JSONC configuration loading, saving, and defaults.
 - `src/types.ts`: shared configuration and log-entry interfaces.
@@ -21,7 +22,7 @@ This repository provides an interactive Node.js CLI for merging SVN revisions in
 
 ## Build, Test, and Development Commands
 
-Run commands from the repository root; configuration is required at `~/.svnmbm/config.jsonc`; relative working-copy paths resolve against its directory. Install Node.js/npm and make `svn` available on `PATH`.
+Run commands from the repository root; configuration is required at `~/.svnmbm/config.jsonc`; relative working-copy paths resolve against its directory. Install Node.js/npm and `svn`; `npm ci` installs `svn-merge-tool` (engine API version 1, introduced in 1.0.12). For local engine development set `SVNMERGE_TOOL_DIR` to the built engine repository.
 
 - `npm ci`: install dependencies from `package-lock.json`.
 - `npm start`: launch the TypeScript CLI through `tsx`.

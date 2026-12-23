@@ -1,51 +1,24 @@
 import { spawn, spawnSync } from 'child_process';
-import { mkdtempSync, writeFileSync, unlinkSync, rmdirSync } from 'node:fs';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
 import { XMLParser, XMLValidator } from 'fast-xml-parser';
 import type { LogEntry } from './types.js';
 import { createSvnLineReader, decodeSvnOutput } from './encoding.js';
+import { logEvent, logError, logSvnCommand } from './run-log.js';
+import { withEngine } from './engine-client.js';
 
 // ── low-level ─────────────────────────────────────────────────────────
 
-/** Run an SVN command, stream each output line to `onLine`. Returns true on exit 0. */
-export function svnExec(
-  args: string[],
-  onLine: (line: string) => void,
-): Promise<boolean> {
-  return new Promise(resolve => {
-    // stdout/stderr must not share partial lines or multibyte characters.
-    const stdout = createSvnLineReader(onLine);
-    const stderr = createSvnLineReader(onLine);
-
-    let proc: ReturnType<typeof spawn>;
-    try {
-      proc = spawn('svn', args);
-    } catch {
-      onLine('[错误] 找不到 svn 命令，请确认已安装并在 PATH 中');
-      resolve(false);
-      return;
-    }
-
-    proc.stdout?.on('data', (d: Buffer) => stdout.write(d));
-    proc.stderr?.on('data', (d: Buffer) => stderr.write(d));
-    proc.on('close', (code: number | null) => {
-      stdout.end();
-      stderr.end();
-      resolve(code === 0);
-    });
-    proc.on('error', () => {
-      onLine('[错误] 找不到 svn 命令，请确认已安装并在 PATH 中');
-      resolve(false);
-    });
-  });
-}
-
 /** Run a quick SVN command silently. Returns stdout or null on failure. */
 function svnSilent(args: string[]): string | null {
+  const context = logSvnCommand(args);
   const r = spawnSync('svn', args, { timeout: 30_000 });
+  const stdout = r.stdout ? decodeSvnOutput(r.stdout) : '';
+  const stderr = r.stderr ? decodeSvnOutput(r.stderr) : '';
+  if (stdout) logEvent(`${context} stdout`, stdout);
+  if (stderr) logEvent(`${context} stderr`, stderr);
+  if (r.error) logError(context, r.error);
+  logEvent(context, `结束 exitCode=${r.status} signal=${r.signal ?? '-'}`);
   if (r.status !== 0) return null;
-  return decodeSvnOutput(r.stdout as Buffer);
+  return stdout;
 }
 
 // ── high-level ────────────────────────────────────────────────────────
@@ -127,8 +100,15 @@ export function isChange(entry: StatusEntry): boolean {
 
 export const svnReadStatus = (path: string) => parseStatus(svnStatus(path));
 
-export async function svnReadStatusAsync(path: string): Promise<StatusEntry[]> {
-  const ordinary = parseStatusXml(await svnCapture(['status', '--xml', '--ignore-externals', path]));
+export interface StatusReadOptions {
+  includeCleanChangelists?: boolean;
+  // Reuse the immediately preceding ordinary scan of this path before any mutation.
+  ordinaryStatus?: StatusEntry[];
+}
+
+export async function svnReadStatusAsync(path: string, options: StatusReadOptions = {}): Promise<StatusEntry[]> {
+  const ordinary = options.ordinaryStatus ?? parseStatusXml(await svnCapture(['status', '--xml', '--ignore-externals', path]));
+  if (options.includeCleanChangelists === false) return ordinary;
   // Include clean changelist members too: an incoming change must not silently commit them.
   const ignored = parseStatusXml(await svnCapture(['status', '--xml', '--verbose', '--ignore-externals', '--changelist', 'ignore-on-commit', path]));
   return [...new Map([...ordinary, ...ignored].map(entry => [entry.path, entry])).values()];
@@ -136,14 +116,30 @@ export async function svnReadStatusAsync(path: string): Promise<StatusEntry[]> {
 
 export async function svnCapture(args: string[]): Promise<string> {
   return new Promise((resolve, reject) => {
+    const context = logSvnCommand(args);
     const stdout: Buffer[] = [], stderr: Buffer[] = [];
     const child = spawn('svn', args);
-    child.stdout.on('data', chunk => stdout.push(chunk));
-    child.stderr.on('data', chunk => stderr.push(chunk));
-    child.on('error', reject);
-    child.on('close', code => code === 0
-      ? resolve(decodeSvnOutput(Buffer.concat(stdout)))
-      : reject(new Error(`svn ${args[0]} 失败: ${decodeSvnOutput(Buffer.concat(stderr))}`)));
+    const stdoutLog = createSvnLineReader(line => logEvent(`${context} stdout`, line), true);
+    const stderrLog = createSvnLineReader(line => logEvent(`${context} stderr`, line), true);
+    child.stdout.on('data', chunk => {
+      stdout.push(chunk);
+      stdoutLog.write(chunk);
+    });
+    child.stderr.on('data', chunk => {
+      stderr.push(chunk);
+      stderrLog.write(chunk);
+    });
+    child.on('error', error => {
+      logError(context, error);
+      reject(error);
+    });
+    child.on('close', (code, signal) => {
+      stdoutLog.end();
+      stderrLog.end();
+      logEvent(context, `结束 exitCode=${code} signal=${signal ?? '-'}`);
+      if (code === 0) resolve(decodeSvnOutput(Buffer.concat(stdout)));
+      else reject(new Error(`svn ${args[0]} 失败: ${decodeSvnOutput(Buffer.concat(stderr))}`));
+    });
   });
 }
 
@@ -206,32 +202,14 @@ export async function svnLogsForRevisions(source: string, revisions: string[]): 
   return [...new Map(entries.map(entry => [entry.rev, entry])).values()].sort((a, b) => Number(a.rev) - Number(b.rev));
 }
 
-export const svnUpdate = (path: string, onLine: (l: string) => void) =>
-  svnExec(['update', '--non-interactive', '--accept', 'postpone', path], onLine);
+export const svnUpdate = (path: string, onLine: (line: string) => void): Promise<boolean> =>
+  withEngine(engine => engine.svnUpdate(path, onLine));
 
-export const svnMerge = (srcUrl: string, revArgs: string[], tgtPath: string, onLine: (l: string) => void) =>
-  svnExec(['merge', '--non-interactive', '--accept', 'postpone', ...revArgs, srcUrl, tgtPath], onLine);
+export const svnMerge = (sourceUrl: string, revisions: string[], path: string, onLine: (line: string) => void): Promise<boolean> =>
+  withEngine(engine => engine.svnMerge(sourceUrl, revisions, path, onLine));
 
-export const svnResolve = (path: string, accept: 'theirs-full' | 'working', onLine: (l: string) => void) =>
-  svnExec(['resolve', '--non-interactive', '--accept', accept, '--depth', 'empty', '--', `${path}@`], onLine);
+export const svnResolve = (path: string, accept: 'theirs-full' | 'working', onLine: (line: string) => void): Promise<boolean> =>
+  withEngine(engine => engine.svnResolve(path, accept, onLine));
 
-export async function svnCommit(path: string, message: string, onLine: (l: string) => void, targets?: string[]): Promise<boolean> {
-  const directory = mkdtempSync(join(tmpdir(), 'svn-merge-message-'));
-  const file = join(directory, 'message.txt');
-  const targetsFile = join(directory, 'targets.txt');
-  try {
-    if (targets?.length === 0) return true;
-    writeFileSync(file, message, 'utf8');
-    if (targets) {
-      if (targets.some(target => /[\r\n]/.test(target))) throw new Error('提交路径包含换行，无法安全提交');
-      writeFileSync(targetsFile, targets.map(target => `${target}@`).join('\n'), 'utf8');
-    }
-    return await svnExec(['commit', ...(targets ? ['--targets', targetsFile, '--depth', 'empty'] : [path]),
-      '--file', file, '--encoding', 'UTF-8', '--keep-changelists'], onLine);
-  } finally {
-    for (const temporary of [file, targetsFile]) {
-      try { unlinkSync(temporary); } catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; }
-    }
-    rmdirSync(directory);
-  }
-}
+export const svnCommit = (path: string, message: string, onLine: (line: string) => void, targets?: string[]): Promise<boolean> =>
+  withEngine(engine => engine.svnCommit(path, message, onLine, targets));

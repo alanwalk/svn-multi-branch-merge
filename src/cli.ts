@@ -26,6 +26,7 @@ revision:
 配置:
   ~/.svnmbm/config.jsonc（Windows: %USERPROFILE%\\.svnmbm\\config.jsonc）
   相对副本路径以配置文件所在目录为基准。缺少配置会报错并显示格式示例。
+  每次运行的详细日志保存在 ~/.svnmbm/logs/ 下。
 
 默认合并后等待提交确认；加 -C 且全部正常时自动提交。异常始终须确认。
 工作副本不干净时需人工处理，输入 c 才会执行清理。

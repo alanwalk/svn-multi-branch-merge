@@ -1,15 +1,13 @@
-import { loadMergeIgnores, isMergeIgnored, revertMergeIgnores } from './merge-ignore.js';
-import { existsSync } from 'node:fs';
+import { loadMergeIgnores, isMergeIgnored } from './merge-ignore.js';
 import { mapConcurrent, validateMergeTargets, DEFAULT_CONCURRENCY } from './concurrency.js';
 import type { ProgressCallback } from './progress.js';
 export { validateMergeTargets } from './concurrency.js';
 import stringWidth from 'string-width';
 import type { LogEntry } from './types.js';
-import {
-  svnUpdate, svnMerge, svnResolve, svnReadStatusAsync, svnCommit, svnMergedRevisions,
-  isConflict, isChange, type StatusEntry,
-} from './svn.js';
-import { dirtyEntries, snapshotIgnored, changedIgnored, ignoredChangelist, pathKey, containsPath } from './workspace.js';
+import { svnReadStatusAsync, type StatusEntry } from './svn.js';
+import { dirtyEntries } from './workspace.js';
+import { withEngine, type EngineOverrides } from './engine-client.js';
+import { logEvent, logError } from './run-log.js';
 
 export interface ConflictResult {
   path: string;
@@ -32,12 +30,6 @@ export interface MergeResult {
   ignoredSnapshot?: Record<string, string>;
 }
 
-const operations = {
-  exists: existsSync, update: svnUpdate, merge: svnMerge,
-  resolve: svnResolve, status: svnReadStatusAsync as (path: string) => StatusEntry[] | Promise<StatusEntry[]>, commit: svnCommit,
-  merged: svnMergedRevisions,
-};
-
 export interface MergeTarget { branch: string; path: string; revisions?: string[] }
 
 export async function checkWorkspaces(
@@ -47,24 +39,16 @@ export async function checkWorkspaces(
     onProgress(index, '读取工作副本状态');
     try {
       const ignores = loadMergeIgnores(target.path);
-      const dirty = dirtyEntries(await readStatus(target.path)).filter(entry => !isMergeIgnored(entry.path, ignores));
+      const dirty = dirtyEntries(await readStatus(target.path, { includeCleanChangelists: false })).filter(entry => !isMergeIgnored(entry.path, ignores));
       onProgress(index, dirty.length ? '存在本地修改，需处理' : '检查通过', { status: dirty.length ? 'error' : 'success' });
       return dirty.length ? `${target.branch}: 工作副本不干净，请先处理\n` + dirty.map(entry => `  ${entry.text}${entry.property} ${entry.path}`).join('\n') : '';
     } catch (error) {
+      logError(`检查/${target.branch}`, error);
       onProgress(index, String(error), { status: 'error' });
       return target.branch + ': ' + String(error);
     }
   });
   return issues.filter(Boolean);
-}
-
-export function requestedRevisions(args: string[]): string[] {
-  if (args[0] === '-c' && /^\d+(,\d+)*$/.test(args[1])) return [...new Set(args[1].split(','))];
-  if (args[0] === '-r' && /^\d+:\d+$/.test(args[1])) {
-    const [start, end] = args[1].split(':').map(Number);
-    if (end > start && end - start <= 100000) return Array.from({ length: end - start }, (_, index) => String(start + index + 1));
-  }
-  throw new Error('仅支持正向数字版本合并');
 }
 
 export function readConcurrency(args: string[]): number {
@@ -91,6 +75,7 @@ export async function mergeBranches(
         ? { branch, path, status: 'unchanged', changes: [], conflicts: [], revisions: [], message: '没有待合并版本' }
         : await run(branch, path, sourceUrl, targetRevisions ? ['-c', targetRevisions.join(',')] : revisions, line => onProgress(index, line));
     } catch (error) {
+      logError(`合并/${branch}`, error);
       result = { branch, path, status: 'error', changes: [], conflicts: [], message: String(error) };
     }
     const labels: Record<MergeResult['status'], string> = {
@@ -103,104 +88,9 @@ export async function mergeBranches(
 
 export async function mergeBranch(
   branch: string, path: string, sourceUrl: string, revisions: string[],
-  onLine: (line: string) => void, overrides: Partial<typeof operations> = {},
+  onLine: (line: string) => void, overrides: EngineOverrides = {},
 ): Promise<MergeResult> {
-  const ops = { ...operations, ...overrides };
-  const result: MergeResult = { branch, path, status: 'error', changes: [], conflicts: [] };
-  const touchedIgnored = new Set<string>();
-  const recordLine = (line: string) => {
-    // SVN update/merge notifications have four status columns followed by a path.
-    if (/^[ ADUGCEBR]{4} /.test(line) && /[ADUGCEBR]/.test(line.slice(0, 4))) {
-      const notified = line.slice(5).trim();
-      for (const ignored of Object.keys(result.ignoredSnapshot ?? {})) {
-        if (pathKey(notified) === ignored || (('ADR'.includes(line[0]) || line[3] === 'C') && containsPath(notified, ignored))) touchedIgnored.add(ignored);
-      }
-    }
-    onLine(line);
-  };
-  // Resolve only newly encountered conflicts, never pre-existing conflicts.
-  const resolveConflicts = async () => {
-    await revertMergeIgnores(path, result.mergeIgnores ?? [], await ops.status(path), onLine);
-    for (const changed of await changedIgnored(result.ignoredSnapshot ?? {})) touchedIgnored.add(changed);
-    const conflicts = (await ops.status(path)).filter(isConflict);
-    for (const entry of conflicts) {
-      if (entry.changelist === ignoredChangelist || pathKey(entry.path) in (result.ignoredSnapshot ?? {})) touchedIgnored.add(pathKey(entry.path));
-    }
-    for (const protectedPath of touchedIgnored) {
-      if (!result.conflicts.some(entry => pathKey(entry.path) === protectedPath)) {
-        result.conflicts.push({ path: protectedPath, tree: false, resolution: 'unresolved', reason: 'ignore-on-commit 文件被更新或合并触碰，需人工处理' });
-      }
-    }
-    for (const entry of conflicts) {
-      if (touchedIgnored.has(pathKey(entry.path))) continue;
-      const detail: ConflictResult = { path: entry.path, tree: entry.treeConflict, resolution: 'unresolved' };
-      result.conflicts.push(detail);
-      onLine(`解决${detail.tree ? '树' : '普通'}冲突: ${entry.path} (theirs-full)`);
-      await ops.resolve(entry.path, 'theirs-full', onLine);
-      let remaining = (await ops.status(path)).find(item => item.path === entry.path && isConflict(item));
-      if (!remaining) {
-        detail.resolution = 'theirs-full';
-      } else if (remaining.treeConflict && remaining.text !== 'C' && remaining.property !== 'C') {
-        onLine(`树冲突回退: ${entry.path} (accept working，保留工作副本状态)`);
-        await ops.resolve(entry.path, 'working', onLine);
-        remaining = (await ops.status(path)).find(item => item.path === entry.path && isConflict(item));
-        if (!remaining) detail.resolution = 'working';
-      }
-    }
-    const state = await ops.status(path);
-    result.changes = state.filter(entry => isChange(entry) && !isMergeIgnored(entry.path, result.mergeIgnores ?? []) && entry.changelist !== ignoredChangelist && !(pathKey(entry.path) in (result.ignoredSnapshot ?? {})));
-    return state.some(isConflict) || touchedIgnored.size > 0;
-  };
-  try {
-    if (!path || !ops.exists(path)) throw new Error(`路径不存在: ${path}`);
-    result.mergeIgnores = loadMergeIgnores(path);
-    const initialState = await ops.status(path);
-    const initial = initialState.filter(entry => !isMergeIgnored(entry.path, result.mergeIgnores!));
-    const existing = initial.filter(isConflict);
-    if (existing.length) {
-      result.conflicts = existing.map(entry => ({ path: entry.path, tree: entry.treeConflict, resolution: 'unresolved' }));
-      result.status = 'conflict';
-      result.message = '已有冲突，跳过更新和合并';
-      return result;
-    }
-    const dirty = dirtyEntries(initial);
-    if (dirty.length) throw new Error('工作副本不干净，请先处理:\n' + dirty.map(entry => entry.path).join('\n'));
-    result.ignoredSnapshot = await snapshotIgnored(initialState);
-    await revertMergeIgnores(path, result.mergeIgnores, initialState, onLine);
-    onLine(`svn update ${path}`);
-    const updated = await ops.update(path, recordLine);
-    const updateConflicts = await resolveConflicts();
-    if (!updated) throw new Error('update 失败，保留现场，不提交');
-    if (updateConflicts) {
-      result.status = 'conflict';
-      result.message = '更新冲突未解决，未执行合并';
-      return result;
-    }
-    const requested = requestedRevisions(revisions);
-    const alreadyMerged = await ops.merged(sourceUrl, path, requested);
-    result.revisions = requested.filter(revision => !alreadyMerged.has(revision));
-    result.skippedRevisions = requested.filter(revision => alreadyMerged.has(revision));
-    if (!result.revisions.length) {
-      result.status = 'unchanged';
-      result.message = '所选版本均已合并，跳过合并及提交';
-      return result;
-    }
-    // Full merges can contain thousands of revisions; keep each command bounded.
-    const batchSize = result.mergeIgnores.length ? 1 : 100;
-    for (let offset = 0; offset < result.revisions.length; offset += batchSize) {
-      const filteredArgs = ['-c', result.revisions.slice(offset, offset + batchSize).join(',')];
-      onLine(`svn merge ${filteredArgs.join(' ')} ${sourceUrl}`);
-      const merged = await ops.merge(sourceUrl, filteredArgs, path, recordLine);
-      const unresolved = await resolveConflicts();
-      if (!merged) throw new Error('merge 失败，可能仅部分合并，不提交');
-      if (unresolved) { result.status = 'conflict'; return result; }
-    }
-    result.status = result.changes.length ? 'ready' : 'unchanged';
-  } catch (error) {
-    result.status = 'error';
-    result.message = error instanceof Error ? error.message : String(error);
-  }
-  return result;
+  return withEngine(engine => engine.mergeBranch(branch, path, sourceUrl, revisions, onLine, overrides));
 }
 
 export function formatCommitMessage(source: string, entries: LogEntry[]): string {
@@ -260,28 +150,22 @@ export function requiresConfirmation(results: MergeResult[], skipConfirmation: b
 /** The caller displays the complete summary before entering this commit phase. */
 export async function commitAfterSummary(
   results: MergeResult[], message: string, skipConfirmation: boolean,
-  confirm: () => Promise<boolean>, onLine: (line: string) => void, overrides: Partial<typeof operations> = {},
+  confirm: () => Promise<boolean>, onLine: (line: string) => void, overrides: EngineOverrides = {},
   concurrency = DEFAULT_CONCURRENCY,
   showProgress: (run: (update: ProgressCallback) => Promise<void>) => Promise<void> = run => run((_index, line) => onLine(line)),
 ): Promise<boolean> {
-  const ops = { ...operations, ...overrides };
   if (!Number.isSafeInteger(concurrency) || concurrency < 1) throw new Error('并发数必须是正整数');
-  const checkProtected = async (result: MergeResult, report = onLine) => {
-    const changed = await changedIgnored(result.ignoredSnapshot ?? {});
-    for (const path of changed) {
-      if (!result.conflicts.some(conflict => pathKey(conflict.path) === path)) {
-        result.conflicts.push({ path, tree: false, resolution: 'unresolved', reason: 'ignore-on-commit 文件在合并后变化，需人工处理' });
-      }
-    }
-    if (changed.length) {
-      result.status = 'conflict';
-      result.message = 'ignore-on-commit 文件发生变化，不自动提交';
-      report(`${result.branch}: ${result.message}\n${changed.join('\n')}`);
-    }
-    return changed.length > 0;
-  };
-  for (const result of results.filter(result => result.status === 'ready')) await checkProtected(result);
-  if (requiresConfirmation(results, skipConfirmation) && !await confirm()) return false;
+  for (const result of results.filter(result => result.status === 'ready')) {
+    await withEngine(engine => engine.checkProtected(result, onLine));
+  }
+  if (requiresConfirmation(results, skipConfirmation)) {
+    logEvent('确认', '提交需要人工确认');
+    const confirmed = await confirm();
+    logEvent('确认', confirmed ? '确认提交' : '取消提交');
+    if (!confirmed) return false;
+  } else {
+    logEvent('确认', '全部正常，自动提交');
+  }
   await showProgress(async update => {
     await mapConcurrent(results, concurrency, async (result, index) => {
       const report = (line: string) => update(index, line);
@@ -291,36 +175,9 @@ export async function commitAfterSummary(
       }
       report('正在检查提交状态');
       try {
-        // Recheck after the user has inspected the working copies.
-        if (await checkProtected(result, report)) return;
-        const commitIgnores = [...(result.mergeIgnores ?? []), ...loadMergeIgnores(result.path)];
-        result.mergeIgnores = commitIgnores;
-        await revertMergeIgnores(result.path, commitIgnores, await ops.status(result.path), report);
-        const state = await ops.status(result.path);
-        if (state.some(isConflict)) {
-          result.status = 'conflict';
-          result.message = '提交前检测到未解决冲突，跳过提交';
-          report(`${result.branch}: ${result.message}`);
-          return;
-        }
-        const changes = state.filter(entry => isChange(entry) && !isMergeIgnored(entry.path, result.mergeIgnores ?? []) && entry.changelist !== ignoredChangelist && !(pathKey(entry.path) in (result.ignoredSnapshot ?? {})));
-        const planned = new Set(result.changes.map(entry => pathKey(entry.path)));
-        if (changes.some(entry => !planned.has(pathKey(entry.path)))) throw new Error('提交前发现计划外本地修改，请先处理');
-        const ignored = [...(result.mergeIgnores ?? []), ...Object.keys(result.ignoredSnapshot ?? {}), ...state.filter(entry => entry.changelist === ignoredChangelist).map(entry => entry.path)];
-        if (changes.some(entry => 'ADR'.includes(entry.text) && ignored.some(path => containsPath(entry.path, path)))) {
-          throw new Error('目录结构变更包含 ignore-on-commit 文件，需人工处理');
-        }
-        if (!changes.length) {
-          result.status = 'unchanged';
-          result.message = '没有可提交变更（已排除 ignore-on-commit）';
-          return;
-        }
-        report(`${result.branch}: svn commit`);
-        const ok = await ops.commit(result.path, result.commitMessage ?? message, report, changes.map(entry => entry.path));
-        result.status = ok ? 'committed' : 'error';
-        result.message = ok ? '提交成功' : '提交失败，保留工作副本变更';
-        report(`${result.branch}: ${result.message}`);
+        await withEngine(engine => engine.commitBranch(result, message, report, overrides));
       } catch (error) {
+        logError(`提交/${result.branch}`, error);
         result.status = 'error';
         result.message = String(error);
         report(`${result.branch}: ${result.message}`);

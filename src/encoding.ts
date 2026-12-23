@@ -8,10 +8,15 @@ export function decodeSvnOutput(data: Uint8Array): string {
 }
 
 /** Buffer bytes until a complete line so split characters remain intact. */
-export function createSvnLineReader(onLine: (line: string) => void) {
+export function createSvnLineReader(onLine: (line: string) => void, preserveWhitespace = false) {
   let pending = Buffer.alloc(0);
   const emit = (data: Buffer) => {
-    const line = decodeSvnOutput(data).trimEnd();
+    const decoded = decodeSvnOutput(data);
+    if (preserveWhitespace) {
+      onLine(decoded.replace(/\r$/, ''));
+      return;
+    }
+    const line = decoded.trimEnd();
     if (line) onLine(line);
   };
   return {
@@ -24,7 +29,7 @@ export function createSvnLineReader(onLine: (line: string) => void) {
       }
     },
     end() {
-      emit(pending);
+      if (pending.length) emit(pending);
       pending = Buffer.alloc(0);
     },
   };

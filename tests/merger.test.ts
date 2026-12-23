@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { spawnSync } from 'node:child_process';
 import { mergeBranch, mergeBranches, commitAfterSummary, formatMergeSummary, formatCommitMessage, requiresConfirmation, type MergeResult } from '../src/merger.js';
-import { parseStatus, isConflict, isChange, svnReadStatus, svnGetSourceName, svnFetchRevisionLogs, svnUpdate, svnMerge, svnResolve, svnCommit } from '../src/svn.js';
+import { parseStatus, isConflict, isChange, svnReadStatus, svnGetSourceName, svnFetchRevisionLogs, svnUpdate, svnMerge, svnResolve, svnCommit, type StatusReadOptions } from '../src/svn.js';
 
 const quiet = () => {};
 const ready = (): MergeResult => ({ branch: 'target', path: 'target', status: 'ready', changes: parseStatus('M       target/file'), conflicts: [] });
@@ -103,6 +103,40 @@ test('failed merge is not ready even if its partial changes have no conflicts', 
   const result = await mergeBranch('target', 'target', 'source', ['-c', '10'], quiet, ops);
   assert.equal(result.status, 'error');
   assert.equal(result.changes.length, 1);
+});
+
+test('normal revision batches scan status once each and recheck the full state before commit', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'svn-status-count-'));
+  try {
+    writeFileSync(join(root, 'svnmerge.yaml'), 'ignore: [svnmerge.yaml, ignored.txt]\n');
+    const scans: string[] = [];
+    const batches: string[] = [];
+    const changedPath = join(root, 'normal.txt');
+    const ops = {
+      exists: () => true,
+      status: (_path: string, options: StatusReadOptions = {}) => {
+        scans.push(options.includeCleanChangelists === false ? 'ordinary' : 'with-clean-changelists');
+        return batches.length ? parseStatus(`M       ${changedPath}`) : [];
+      },
+      update: async () => true,
+      merged: async () => new Set<string>(),
+      merge: async (_source: string, args: string[]) => { batches.push(args[1]); return true; },
+      commit: async (_path: string, _message: string, _onLine: (line: string) => void, paths?: string[]) => {
+        assert.deepEqual(paths, [changedPath]);
+        return true;
+      },
+    };
+    const result = await mergeBranch('target', root, 'source', ['-c', '10,11,12'], quiet, ops);
+    assert.equal(result.status, 'ready');
+    assert.deepEqual(batches, ['10', '11', '12']);
+    assert.deepEqual(scans, ['with-clean-changelists', 'ordinary', 'ordinary', 'ordinary', 'ordinary']);
+    await commitAfterSummary([result], 'test', false, async () => {
+      assert.equal(scans.length, 5, 'recheck must occur after confirmation');
+      return true;
+    }, quiet, ops);
+    assert.equal(result.status, 'committed');
+    assert.deepEqual(scans, ['with-clean-changelists', 'ordinary', 'ordinary', 'ordinary', 'ordinary', 'with-clean-changelists']);
+  } finally { rmSync(root, { recursive: true, force: true }); }
 });
 
 test('real SVN: resolve text/property/tree conflicts, summarize, then commit', { timeout: 120000 }, async () => {

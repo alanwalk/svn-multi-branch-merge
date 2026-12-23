@@ -1,6 +1,7 @@
 import { stripVTControlCharacters } from 'node:util';
 import { createLogUpdate } from 'log-update';
 import cliTruncate from 'cli-truncate';
+import { logEvent } from './run-log.js';
 export type ProgressCallback = (index: number, line: string, result?: { status: string }) => void;
 
 export interface BranchProgress {
@@ -32,6 +33,7 @@ export function formatProgress(items: BranchProgress[], columns: number, rows: n
 }
 
 export function createBranchProgress(branches: string[], phase: string) {
+  logEvent(phase, `阶段开始，目标: ${branches.join(', ')}`);
   let items: BranchProgress[] = branches.map(branch => ({ branch, latest: '等待开始', running: false }));
   const tty = Boolean(process.stdout.isTTY);
   const render = tty ? createLogUpdate(process.stdout) : undefined;
@@ -41,16 +43,19 @@ export function createBranchProgress(branches: string[], phase: string) {
   return {
     setPhase(nextPhase: string) {
       phase = nextPhase;
+      logEvent(phase, `阶段开始，目标: ${branches.join(', ')}`);
       items = branches.map(branch => ({ branch, latest: `等待${phase}`, running: false }));
       draw();
     },
     update(index: number, line: string, result?: { status: string }) {
+      logEvent(`${phase}/${branches[index]}`, result ? `${line} [状态: ${result.status}]` : line);
       items[index] = { branch: branches[index], latest: line, running: !result, result };
       if (!tty) return;
       // Collapse bursts of SVN file notifications into a single redraw.
       if (!timer) timer = setTimeout(() => { timer = undefined; draw(); }, 80);
     },
     finish() {
+      logEvent(phase, '阶段结束');
       if (timer) clearTimeout(timer);
       draw();
       render?.done();
