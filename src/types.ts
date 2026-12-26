@@ -4,6 +4,7 @@ export interface BranchConfig {
 }
 
 export interface Config {
+  verbose?: boolean;
   branches: Record<string, BranchConfig>;
   tree: Record<string, string[]>;
 }

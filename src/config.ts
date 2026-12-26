@@ -7,6 +7,7 @@ import type { Config } from './types.js';
 export const configPath = () => join(homedir(), '.svnmbm', 'config.jsonc');
 
 export const DEFAULT_CONFIG: Config = {
+  verbose: false,
   branches: {
     trunk: { local_path: './working-copies/trunk', enabled: true },
     release: { local_path: './working-copies/release', enabled: true },
@@ -24,6 +25,9 @@ export function parseConfig(content: string, path = configPath()): Config {
     const error = errors[0];
     const prefix = text.slice(0, error.offset).split('\n');
     throw new Error(`${path}:${prefix.length}:${prefix.at(-1)!.length + 1} 配置语法错误: ${printParseErrorCode(error.error)}`);
+  }
+  if (config?.verbose !== undefined && typeof config.verbose !== 'boolean') {
+    throw new Error(`${path} 的 verbose 必须为 true 或 false`);
   }
   return config as Config;
 }

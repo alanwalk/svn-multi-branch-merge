@@ -1,6 +1,6 @@
 {
   "name": "@alanwalk/svn-multi-branch-merge",
-  "version": "1.0.5",
+  "version": "1.0.6",
   "publishConfig": {
     "access": "public",
     "registry": "https://registry.npmjs.org/"
@@ -35,7 +35,7 @@
     "jsonc-parser": "^3.3.1",
     "log-update": "^8.0.0",
     "string-width": "^8.2.2",
-    "svn-merge-tool": "1.0.13"
+    "svn-merge-tool": "1.0.14"
   },
   "devDependencies": {
     "@types/node": "^22.0.0",

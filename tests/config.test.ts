@@ -38,6 +38,12 @@ test('JSONC accepts comments and trailing commas without altering string content
   assert.deepEqual(config.tree, { dev: [] });
 });
 
+test('verbose is a top-level JSONC boolean', () => {
+  assert.equal(parseConfig('{"verbose": true,}').verbose, true);
+  assert.equal(parseConfig('{"verbose": false}').verbose, false);
+  assert.throws(() => parseConfig('{"verbose": "false"}'), /verbose 必须/);
+});
+
 test('JSONC rejects syntax errors instead of returning a partial configuration', () => {
   assert.throws(() => parseConfig('{\n "branches": { broken }\n}'), /config\.jsonc:2:\d+ 配置语法错误/);
 });

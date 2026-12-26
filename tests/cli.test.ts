@@ -13,10 +13,18 @@ const config: Config = {
   tree: { source: ['child', 'disabled'], child: ['leaf'] },
 };
 
+test('verbose follows configuration unless overridden by a CLI flag', () => {
+  const detailed = { ...config, verbose: true };
+  assert.equal(parseArguments([], detailed).verbose, true);
+  assert.equal(parseArguments(['--verbose'], config).verbose, true);
+  assert.equal(parseArguments(['source', '--no-verbose'], detailed).verbose, false);
+  assert.equal(parseArguments(['--verbose', 'source', '12', '-C'], { ...config, verbose: false }).verbose, true);
+});
+
 test('quick arguments default to full merge and preserve revision and option parsing', () => {
   assert.equal(parseArguments([], config).quick, false);
   assert.equal(parseArguments(['--skip-summary-confirm'], config).quick, false);
-  assert.deepEqual(parseArguments(['source'], config), { source: 'source', revisions: undefined, quick: true, concurrency: 6, skipConfirmation: false });
+  assert.deepEqual(parseArguments(['source'], config), { source: 'source', revisions: undefined, quick: true, concurrency: 6, skipConfirmation: false, verbose: false });
   assert.deepEqual(parseArguments(['--concurrency', '2', 'source', ' 12 , 14-16 '], config).revisions, ['12', '14', '15', '16']);
   assert.equal(parseArguments(['source', '--concurrency=3'], config).concurrency, 3);
   assert.equal(parseArguments(['source', '8888'], config).skipConfirmation, false);
@@ -153,10 +161,15 @@ test('quick CLI requires confirmation by default and auto-commits only with -C i
       svn('commit', join(root, 'source'), '-m', text);
       localScanRevisions.push(run('svnlook', ['youngest', repo]).trim());
     }
-    assert.match(launch(localScanRevisions.join(','), '-C'), /提交成功/);
+    const detailedOutput = launch(localScanRevisions.join(','), '-C', '--verbose');
+    assert.match(detailedOutput, /提交成功/);
+    assert.match(detailedOutput, /\[合并\/child\] svn merge -c/);
+    assert.match(detailedOutput, /\[提交\/child\] .*提交成功/);
     const localScanLog = readNewLog();
-    assert.match(localScanLog, /\[合并\/child\] 局部状态检查/);
-    assert.match(localScanLog, /\[合并\/child\] 全量状态检查: 合并汇总前完整检查/);
+    const finalMerge = localScanLog.lastIndexOf(' 开始 svn ["merge"');
+    assert.ok(finalMerge >= 0);
+    const finalScan = localScanLog.slice(finalMerge).match(/\[svnmerge #\d+ status\] 开始 svn .*$/m);
+    assert.ok(finalScan && !finalScan[0].includes('"--depth"'));
     const statusCommands = localScanLog.match(/\[svnmerge #\d+ status\] 开始 svn .*$/gm) ?? [];
     assert.equal(statusCommands.filter(line => line.includes('"--depth","empty"')).length, 1);
     assert.equal(localScanLog.match(/\[svnmerge #\d+ merge\] 开始 svn /g)?.length, 2);

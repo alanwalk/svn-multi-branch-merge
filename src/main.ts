@@ -40,7 +40,7 @@ async function main() {
   const branchNames = Object.keys(config.branches).filter(branch => (config.tree[branch]?.length ?? 0) > 0);
   const options = parseArguments(process.argv.slice(2), config);
   getEngine();
-  const { concurrency } = options;
+  const { concurrency, verbose } = options;
   logEvent('参数', JSON.stringify(options));
   console.log(chalk.bold.cyan('\n╔══════════════════════════════╗'));
   console.log(chalk.bold.cyan('║  SVN Multi-Branch Merge CLI  ║'));
@@ -128,7 +128,7 @@ async function main() {
   validateMergeTargets(mergeTargets);
   // Keep consecutive preparation phases in one live progress region.
   const plans = await (async () => {
-    let progress = createBranchProgress(targets, '检查');
+    let progress = createBranchProgress(targets, '检查', verbose);
     let finished = false;
     const finish = () => {
       if (!finished) { progress.finish(); finished = true; }
@@ -156,7 +156,7 @@ async function main() {
         logEvent('确认', `工作副本处理: ${action}`);
         if (action === 'n') return;
         cleanup = action === 'c';
-        progress = createBranchProgress(targets, cleanup ? '清理' : '检查');
+        progress = createBranchProgress(targets, cleanup ? '清理' : '检查', verbose);
         finished = false;
       }
       progress.setPhase('版本检查');
@@ -204,7 +204,7 @@ async function main() {
   if (!confirmed) { print('已取消'); process.exit(0); }
 
   // Merge all branches before presenting one summary and committing.
-  const results = await withBranchProgress(targets, '合并', update =>
+  const results = await withBranchProgress(targets, '合并', verbose, update =>
     mergeBranches(mode === 'all' ? plans : mergeTargets, srcUrl, ['-c', logs.map(entry => entry.rev).join(',')], concurrency, update));
 
   hr();
@@ -219,7 +219,7 @@ async function main() {
       return confirm({ message: '确认以上合并汇总，继续提交可提交的分支？', default: false });
     },
     svnLine, {}, concurrency,
-    run => withBranchProgress(targets, '提交', run),
+    run => withBranchProgress(targets, '提交', verbose, run),
   );
   if (!proceeded) {
     print('已取消提交，所有合并变更保留在工作副本中。');

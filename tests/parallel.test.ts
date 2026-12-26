@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import test from 'node:test';
+import test, { type TestContext } from 'node:test';
 import { setImmediate } from 'node:timers/promises';
 import cliTruncate from 'cli-truncate';
 import { commitAfterSummary, mergeBranches, checkWorkspaces, readConcurrency, validateMergeTargets, type MergeResult } from '../src/merger.js';
@@ -7,7 +7,7 @@ import { parseStatus } from '../src/svn.js';
 import { cleanWorkspaces } from '../src/workspace.js';
 import { createBranchProgress, formatProgress } from '../src/progress.js';
 
-test('preparation phases retain only final statuses and reset completion counts', t => {
+function captureProgress(t: TestContext): string[] {
   const ttyDescriptor = Object.getOwnPropertyDescriptor(process.stdout, 'isTTY');
   Object.defineProperty(process.stdout, 'isTTY', { configurable: true, value: false });
   t.after(() => {
@@ -16,6 +16,59 @@ test('preparation phases retain only final statuses and reset completion counts'
   });
   const output: string[] = [];
   t.mock.method(console, 'log', (line: string) => { output.push(line); });
+  return output;
+}
+
+test('verbose retains branch details without screen redraws', t => {
+  const output = captureProgress(t);
+  const progress = createBranchProgress(['ko', 'ea'], '检查', true);
+  progress.update(0, '检查通过', { status: 'success' });
+  progress.setPhase('合并');
+  progress.update(1, 'svn merge -c 42 https://example.test/trunk');
+  progress.update(0, 'A    file.txt');
+  progress.update(1, 'svn: E155027: conflict');
+  progress.finish();
+  assert.deepEqual(output, [
+    '[检查/ko] 检查通过',
+    '[合并/ea] svn merge -c 42 https://example.test/trunk',
+    '[合并/ko] A    file.txt',
+    '[合并/ea] svn: E155027: conflict',
+  ]);
+});
+
+test('compact progress keeps revisions and errors visible through noisy SVN output', t => {
+  const output = captureProgress(t);
+  const progress = createBranchProgress(['ko', 'sea', 'ea', 'ru', 'cn', 'hmt'], '合并');
+  progress.update(0, 'svn update E:/work/ko');
+  progress.update(1, 'svn merge -c 92279 https://example.test/trunk');
+  for (const line of [
+    'A    file.xlsx', "--- Recording mergeinfo for merge of r92279 into '.':",
+    '解决普通冲突: file.xlsx (theirs-full)', '树冲突回退: file.xlsx', '已忽略并恢复: file.xlsx',
+  ]) progress.update(1, line);
+  progress.update(2, 'svn merge -c 123,127,140 https://example.test/trunk');
+  progress.update(3, 'svn: E155027: conflict');
+  progress.update(4, '合并完成，待提交（冲突记录 0）', { status: 'ready' });
+  progress.update(5, '仍有冲突（冲突记录 2）', { status: 'conflict' });
+  progress.finish();
+  const text = output.join('\n');
+  assert.match(text, /合并进度 2\/6 · 进行中 4/);
+  assert.match(text, /ko  正在更新工作副本/);
+  assert.match(text, /sea  正在合并 r92279/);
+  assert.match(text, /ea  正在合并 3 个版本（r123 等）/);
+  assert.match(text, /ru  svn: E155027/);
+  assert.match(text, /✓ cn  合并完成，待提交/);
+  assert.match(text, /! hmt  仍有冲突（冲突记录 2）/);
+  assert.doesNotMatch(text, /冲突记录 0|file.xlsx|状态检查|mergeinfo|example.test/);
+
+  const commit = createBranchProgress(['ko'], '提交');
+  commit.update(0, 'ko: svn commit');
+  commit.update(0, 'Sending    file.xlsx');
+  commit.finish();
+  assert.match(output.at(-1)!, /ko  正在提交/);
+});
+
+test('preparation phases retain only final statuses and reset completion counts', t => {
+  const output = captureProgress(t);
   const progress = createBranchProgress(['a', 'b'], '清理');
   progress.update(0, '清理完成', { status: 'success' });
   progress.update(1, '清理完成', { status: 'success' });
